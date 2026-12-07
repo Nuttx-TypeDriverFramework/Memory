@@ -67,6 +67,7 @@ typedef struct at24cxx_dev_state
   uint8_t                              addr_count;
   uint8_t                              pending_block;
   bool                                 abort_requested;
+  bool                                 in_io;
   bool                                 write_pending;
 } at24cxx_dev_state;
 
@@ -88,9 +89,18 @@ static bool at24cxx_is_aborted(at24cxx_dev_state *st)
   return aborted;
 }
 
-static void at24cxx_clear_abort(at24cxx_dev_state *st)
+static void at24cxx_io_enter(at24cxx_dev_state *st)
 {
   irqstate_t flags = spin_lock_irqsave(&st->lock);
+  st->in_io = true;
+  st->abort_requested = false;
+  spin_unlock_irqrestore(&st->lock, flags);
+}
+
+static void at24cxx_io_exit(at24cxx_dev_state *st)
+{
+  irqstate_t flags = spin_lock_irqsave(&st->lock);
+  st->in_io = false;
   st->abort_requested = false;
   spin_unlock_irqrestore(&st->lock, flags);
 }
@@ -286,6 +296,7 @@ static os_result at24cxx_mtd_open(os_mtd_backend *hw)
 #if AT24CXX_HAVE_GPIO
   st->wp_gpio = wp_handle;
 #endif
+  st->in_io = false;
   st->abort_requested = false;
   spin_unlock_irqrestore(&st->lock, flags);
   return OS_RESULT_OK;
@@ -339,6 +350,7 @@ static void at24cxx_mtd_close(os_mtd_backend *hw)
   wp_handle = st->wp_gpio;
   st->wp_gpio = OS_GPIO_INVALID;
 #endif
+  st->in_io = false;
   st->abort_requested = false;
   spin_unlock_irqrestore(&st->lock, flags);
 
@@ -368,7 +380,10 @@ static void at24cxx_mtd_abort(os_mtd_backend *hw)
   irqstate_t flags;
 
   flags = spin_lock_irqsave(&st->lock);
-  st->abort_requested = true;
+  if (st->in_io)
+    {
+      st->abort_requested = true;
+    }
   count = st->addr_count;
   if (count > AT24CXX_MAX_ADDR_SLOTS)
     {
@@ -414,6 +429,8 @@ static os_result at24cxx_mtd_read(os_mtd_backend *hw,
   uint8_t addr_buf[2];
   uint32_t done = 0u;
   os_result res = OS_RESULT_OK;
+
+  at24cxx_io_enter(st);
 
   if (buf == NULL ||
       len == 0u ||
@@ -498,7 +515,7 @@ static os_result at24cxx_mtd_read(os_mtd_backend *hw,
     }
 
 out:
-  at24cxx_clear_abort(st);
+  at24cxx_io_exit(st);
   return res;
 }
 
@@ -516,6 +533,8 @@ static os_result at24cxx_write_pages(at24cxx_dev_state *st,
   bool wp_unlocked = false;
 #endif
   os_result res = OS_RESULT_OK;
+
+  at24cxx_io_enter(st);
 
   if (len == 0u ||
       offset > st->info.total_bytes ||
@@ -551,6 +570,12 @@ static os_result at24cxx_write_pages(at24cxx_dev_state *st,
   if (at24cxx_is_aborted(st))
     {
       res = AT24_RES(OS_CANCELLED);
+      goto out;
+    }
+
+  if (os_typed_deadline_expired(deadline))
+    {
+      res = AT24_RES(OS_TIMEOUT);
       goto out;
     }
 
@@ -619,13 +644,18 @@ static os_result at24cxx_write_pages(at24cxx_dev_state *st,
                          st->tx_buf,
                          addr_len + chunk,
                          deadline);
+      if (res.code == OS_OK ||
+          res.code == OS_TIMEOUT ||
+          res.code == OS_CANCELLED)
+        {
+          st->write_pending = true;
+          st->pending_block = (uint8_t)block_idx;
+        }
+
       if (res.code != OS_OK)
         {
           goto out;
         }
-
-      st->write_pending = true;
-      st->pending_block = (uint8_t)block_idx;
 
       res = at24cxx_wait_write_ready(st, st->i2c[block_idx], deadline);
       if (res.code != OS_OK)
@@ -647,7 +677,7 @@ out:
         }
     }
 #endif
-  at24cxx_clear_abort(st);
+  at24cxx_io_exit(st);
   return res;
 }
 
@@ -661,7 +691,6 @@ static os_result at24cxx_mtd_write(os_mtd_backend *hw,
 
   if (buf == NULL || len == 0u)
     {
-      at24cxx_clear_abort(st);
       return AT24_RES(OS_INVALID_ARGUMENT);
     }
 
@@ -679,7 +708,6 @@ static os_result at24cxx_mtd_erase(os_mtd_backend *hw,
       (offset % (uint64_t)st->info.erase_size) != 0u ||
       (len % (uint64_t)st->info.erase_size) != 0u)
     {
-      at24cxx_clear_abort(st);
       return AT24_RES(OS_ALIGNMENT_ERROR);
     }
 

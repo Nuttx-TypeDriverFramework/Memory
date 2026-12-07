@@ -1,5 +1,6 @@
 /* Chip-independent Winbond W25Qxx SPI NOR Flash Typed MTD Driver */
 #include <nuttx/config.h>
+#include <nuttx/spinlock.h>
 #include <nuttx/typed/backend/mtd.h>
 #include <nuttx/typed/driver.h>
 #include <nuttx/typed/platform.h>
@@ -36,12 +37,15 @@ typedef struct w25qxx_dev_state
   const os_device_desc                *dev;
   const struct w25qxx_driver_config   *cfg;
   os_mtd_port                         *mtd_port;
+  spinlock_t                           lock;
   os_spi_slave_config                  slave_cfg;
   os_spi                               spi;
   os_mtd_info                          info;
   bool                                 use_4byte_addr;
   bool                                 session_open;
-  volatile bool                        abort_requested;
+  bool                                 abort_requested;
+  bool                                 in_io;
+  bool                                 busy_pending;
   bool                                 probed;
 } w25qxx_dev_state;
 
@@ -100,7 +104,31 @@ static os_result w25qxx_write_enable(os_spi spi, os_deadline deadline)
   return os_spi_send(spi, &cmd, 1u, deadline);
 }
 
-static os_result w25qxx_wait_ready(const w25qxx_dev_state *st,
+static bool w25qxx_is_aborted(w25qxx_dev_state *st)
+{
+  irqstate_t flags = spin_lock_irqsave(&st->lock);
+  bool aborted = st->abort_requested;
+  spin_unlock_irqrestore(&st->lock, flags);
+  return aborted;
+}
+
+static void w25qxx_io_enter(w25qxx_dev_state *st)
+{
+  irqstate_t flags = spin_lock_irqsave(&st->lock);
+  st->in_io = true;
+  st->abort_requested = false;
+  spin_unlock_irqrestore(&st->lock, flags);
+}
+
+static void w25qxx_io_exit(w25qxx_dev_state *st)
+{
+  irqstate_t flags = spin_lock_irqsave(&st->lock);
+  st->in_io = false;
+  st->abort_requested = false;
+  spin_unlock_irqrestore(&st->lock, flags);
+}
+
+static os_result w25qxx_wait_ready(w25qxx_dev_state *st,
                                    os_spi spi,
                                    os_deadline deadline)
 {
@@ -125,7 +153,7 @@ static os_result w25qxx_wait_ready(const w25qxx_dev_state *st,
       os_result res;
       uint64_t now_ns = 0u;
 
-      if (st != NULL && st->abort_requested)
+      if (st != NULL && w25qxx_is_aborted(st))
         {
           return W25_RES(OS_CANCELLED);
         }
@@ -138,10 +166,14 @@ static os_result w25qxx_wait_ready(const w25qxx_dev_state *st,
 
       if ((sr1 & W25QXX_SR1_BUSY) == 0u)
         {
+          if (st != NULL)
+            {
+              st->busy_pending = false;
+            }
           return OS_RESULT_OK;
         }
 
-      if (st != NULL && st->abort_requested)
+      if (st != NULL && w25qxx_is_aborted(st))
         {
           return W25_RES(OS_CANCELLED);
         }
@@ -194,9 +226,21 @@ static os_result w25qxx_wait_ready(const w25qxx_dev_state *st,
     }
 }
 
+static os_result w25qxx_drain_busy(w25qxx_dev_state *st, os_deadline deadline)
+{
+  if (!st->busy_pending)
+    {
+      return OS_RESULT_OK;
+    }
+
+  return w25qxx_wait_ready(st, st->spi, deadline);
+}
+
 static os_result w25qxx_mtd_open(os_mtd_backend *hw)
 {
   w25qxx_dev_state *st = OS_CONTAINER_OF(hw, w25qxx_dev_state, backend);
+  os_spi spi_handle = OS_SPI_INVALID;
+  irqstate_t flags;
   os_result res;
 
   if (st->dev == NULL || st->dev->parent == NULL)
@@ -204,47 +248,76 @@ static os_result w25qxx_mtd_open(os_mtd_backend *hw)
       return W25_RES(OS_UNAVAILABLE);
     }
 
+  flags = spin_lock_irqsave(&st->lock);
   if (st->session_open && st->spi.v != 0u)
     {
       st->abort_requested = false;
+      spin_unlock_irqrestore(&st->lock, flags);
       return OS_RESULT_OK;
     }
+  spin_unlock_irqrestore(&st->lock, flags);
 
-  res = os_spi_open_device(st->dev->parent, &st->slave_cfg, &st->spi);
+  res = os_spi_open_device(st->dev->parent, &st->slave_cfg, &spi_handle);
   if (res.code != OS_OK)
     {
-      st->spi.v = 0u;
       return res;
     }
 
+  /* Commit handle under lock; preserve st->busy_pending across close()/open() */
+  flags = spin_lock_irqsave(&st->lock);
+  st->spi = spi_handle;
   st->abort_requested = false;
+  st->in_io = false;
   st->session_open = true;
+  spin_unlock_irqrestore(&st->lock, flags);
   return OS_RESULT_OK;
 }
 
 static void w25qxx_mtd_abort(os_mtd_backend *hw)
 {
   w25qxx_dev_state *st = OS_CONTAINER_OF(hw, w25qxx_dev_state, backend);
+  os_spi spi_handle = OS_SPI_INVALID;
+  irqstate_t flags;
 
-  st->abort_requested = true;
-  if (st->session_open && st->spi.v != 0u)
+  flags = spin_lock_irqsave(&st->lock);
+  if (st->in_io)
     {
-      (void)os_spi_abort(st->spi);
+      st->abort_requested = true;
+    }
+  if (st->session_open)
+    {
+      spi_handle = st->spi;
+    }
+  spin_unlock_irqrestore(&st->lock, flags);
+
+  if (spi_handle.v != 0u)
+    {
+      (void)os_spi_abort(spi_handle);
     }
 }
 
 static void w25qxx_mtd_close(os_mtd_backend *hw)
 {
   w25qxx_dev_state *st = OS_CONTAINER_OF(hw, w25qxx_dev_state, backend);
+  os_spi spi_handle = OS_SPI_INVALID;
+  irqstate_t flags;
 
-  st->abort_requested = false;
-  if (st->session_open && st->spi.v != 0u)
+  /* Snapshot and clear handle under lock; preserve st->busy_pending */
+  flags = spin_lock_irqsave(&st->lock);
+  if (st->session_open)
     {
-      (void)os_spi_close(st->spi, OS_DEADLINE_MS(200));
+      spi_handle = st->spi;
     }
-
-  st->spi.v = 0u;
+  st->spi = OS_SPI_INVALID;
   st->session_open = false;
+  st->in_io = false;
+  st->abort_requested = false;
+  spin_unlock_irqrestore(&st->lock, flags);
+
+  if (spi_handle.v != 0u)
+    {
+      (void)os_spi_close(spi_handle, OS_DEADLINE_MS(200));
+    }
 }
 
 static os_result w25qxx_mtd_get_info(os_mtd_backend *hw, os_mtd_info *out)
@@ -270,10 +343,31 @@ static os_result w25qxx_mtd_read(os_mtd_backend *hw,
   uint8_t hdr[5];
   uint32_t hdr_len;
   os_spi_transfer_desc segs[2];
+  os_result res = OS_RESULT_OK;
 
   if (!st->session_open || st->spi.v == 0u)
     {
       return W25_RES(OS_UNAVAILABLE);
+    }
+
+  w25qxx_io_enter(st);
+
+  if (w25qxx_is_aborted(st))
+    {
+      res = W25_RES(OS_CANCELLED);
+      goto out;
+    }
+
+  res = w25qxx_drain_busy(st, deadline);
+  if (res.code != OS_OK)
+    {
+      goto out;
+    }
+
+  if (w25qxx_is_aborted(st))
+    {
+      res = W25_RES(OS_CANCELLED);
+      goto out;
     }
 
   hdr_len = encode_cmd_addr(hdr,
@@ -292,7 +386,11 @@ static os_result w25qxx_mtd_read(os_mtd_backend *hw,
   segs[1].len = len;
   segs[1].keep_cs_active = false;
 
-  return os_spi_transfer_seq(st->spi, segs, 2u, deadline);
+  res = os_spi_transfer_seq(st->spi, segs, 2u, deadline);
+
+out:
+  w25qxx_io_exit(st);
+  return res;
 }
 
 static os_result w25qxx_mtd_write(os_mtd_backend *hw,
@@ -303,10 +401,19 @@ static os_result w25qxx_mtd_write(os_mtd_backend *hw,
 {
   w25qxx_dev_state *st = OS_CONTAINER_OF(hw, w25qxx_dev_state, backend);
   uint32_t written = 0u;
+  os_result res = OS_RESULT_OK;
 
   if (!st->session_open || st->spi.v == 0u)
     {
       return W25_RES(OS_UNAVAILABLE);
+    }
+
+  w25qxx_io_enter(st);
+
+  res = w25qxx_drain_busy(st, deadline);
+  if (res.code != OS_OK)
+    {
+      goto out;
     }
 
   while (written < len)
@@ -318,17 +425,17 @@ static os_result w25qxx_mtd_write(os_mtd_backend *hw,
       uint8_t hdr[5];
       uint32_t hdr_len;
       os_spi_transfer_desc segs[2];
-      os_result res;
 
-      if (st->abort_requested)
+      if (w25qxx_is_aborted(st))
         {
-          return W25_RES(OS_CANCELLED);
+          res = W25_RES(OS_CANCELLED);
+          goto out;
         }
 
       res = w25qxx_write_enable(st->spi, deadline);
       if (res.code != OS_OK)
         {
-          return res;
+          goto out;
         }
 
       hdr_len = encode_cmd_addr(hdr,
@@ -348,21 +455,24 @@ static os_result w25qxx_mtd_write(os_mtd_backend *hw,
       segs[1].keep_cs_active = false;
 
       res = os_spi_transfer_seq(st->spi, segs, 2u, deadline);
+      st->busy_pending = true;
       if (res.code != OS_OK)
         {
-          return res;
+          goto out;
         }
 
       res = w25qxx_wait_ready(st, st->spi, deadline);
       if (res.code != OS_OK)
         {
-          return res;
+          goto out;
         }
 
       written += chunk;
     }
 
-  return OS_RESULT_OK;
+out:
+  w25qxx_io_exit(st);
+  return res;
 }
 
 static os_result w25qxx_mtd_erase(os_mtd_backend *hw,
@@ -372,10 +482,19 @@ static os_result w25qxx_mtd_erase(os_mtd_backend *hw,
 {
   w25qxx_dev_state *st = OS_CONTAINER_OF(hw, w25qxx_dev_state, backend);
   uint64_t erased = 0u;
+  os_result res = OS_RESULT_OK;
 
   if (!st->session_open || st->spi.v == 0u)
     {
       return W25_RES(OS_UNAVAILABLE);
+    }
+
+  w25qxx_io_enter(st);
+
+  res = w25qxx_drain_busy(st, deadline);
+  if (res.code != OS_OK)
+    {
+      goto out;
     }
 
   while (erased < len)
@@ -383,17 +502,17 @@ static os_result w25qxx_mtd_erase(os_mtd_backend *hw,
       uint64_t cur_addr = offset + erased;
       uint8_t hdr[5];
       uint32_t hdr_len;
-      os_result res;
 
-      if (st->abort_requested)
+      if (w25qxx_is_aborted(st))
         {
-          return W25_RES(OS_CANCELLED);
+          res = W25_RES(OS_CANCELLED);
+          goto out;
         }
 
       res = w25qxx_write_enable(st->spi, deadline);
       if (res.code != OS_OK)
         {
-          return res;
+          goto out;
         }
 
       hdr_len = encode_cmd_addr(hdr,
@@ -403,21 +522,24 @@ static os_result w25qxx_mtd_erase(os_mtd_backend *hw,
                                 st->use_4byte_addr);
 
       res = os_spi_send(st->spi, hdr, hdr_len, deadline);
+      st->busy_pending = true;
       if (res.code != OS_OK)
         {
-          return res;
+          goto out;
         }
 
       res = w25qxx_wait_ready(st, st->spi, deadline);
       if (res.code != OS_OK)
         {
-          return res;
+          goto out;
         }
 
       erased += W25QXX_SECTOR_BYTES;
     }
 
-  return OS_RESULT_OK;
+out:
+  w25qxx_io_exit(st);
+  return res;
 }
 
 static const os_mtd_backend_ops g_w25qxx_mtd_ops =
@@ -458,6 +580,7 @@ static os_result w25qxx_probe(const os_device_desc *dev,
   st = (w25qxx_dev_state *)dev->drv_priv;
 
   memset(st, 0, sizeof(*st));
+  spin_lock_init(&st->lock);
   st->backend.ops = &g_w25qxx_mtd_ops;
   st->dev = dev;
   st->cfg = cfg;
@@ -490,9 +613,13 @@ static os_result w25qxx_probe(const os_device_desc *dev,
     {
       total_bytes = cfg->capacity_bytes;
     }
-  else if (id_bytes[2] >= 0x10u && id_bytes[2] <= 0x22u)
+  else if (id_bytes[2] >= 0x10u && id_bytes[2] <= 0x19u)
     {
       total_bytes = UINT64_C(1) << id_bytes[2];
+    }
+  else if (id_bytes[2] >= 0x20u && id_bytes[2] <= 0x22u)
+    {
+      total_bytes = UINT64_C(1) << (26u + (id_bytes[2] - 0x20u));
     }
   else
     {
