@@ -1,0 +1,10 @@
+{
+  "id": "Memory",
+  "kind": "modules",
+  "version": "1.0.0",
+  "displayName": "External Memory & Storage Devices",
+  "modules": [
+    "devices/at24cxx",
+    "devices/w25qxx"
+  ]
+}
