@@ -56,6 +56,7 @@ typedef struct at24cxx_dev_state
   os_mtd_backend                       backend;
   const os_device_desc                *dev;
   const struct at24cxx_driver_config  *cfg;
+  os_mtd_port                         *mtd_port;
   spinlock_t                           lock;
   os_mtd_info                          info;
   os_i2c                               i2c[AT24CXX_MAX_ADDR_SLOTS];
@@ -83,8 +84,16 @@ static bool at24cxx_is_pow2(uint32_t value)
 
 static bool at24cxx_is_aborted(at24cxx_dev_state *st)
 {
-  irqstate_t flags = spin_lock_irqsave(&st->lock);
-  bool aborted = st->abort_requested;
+  irqstate_t flags;
+  bool aborted;
+
+  if (st->mtd_port != NULL && os_mtd_backend_is_closing(st->mtd_port))
+    {
+      return true;
+    }
+
+  flags = spin_lock_irqsave(&st->lock);
+  aborted = st->abort_requested;
   spin_unlock_irqrestore(&st->lock, flags);
   return aborted;
 }
@@ -908,7 +917,8 @@ static os_result at24cxx_probe(const os_device_desc *dev,
   st->info.xip_base    = 0u;
   st->info.caps        = OS_MTD_CAP_NO_ERASE;
 
-  if (os_mtd_backend_register(dev, &st->backend) == NULL)
+  st->mtd_port = os_mtd_backend_register(dev, &st->backend);
+  if (st->mtd_port == NULL)
     {
       return AT24_RES(OS_NO_MEMORY);
     }

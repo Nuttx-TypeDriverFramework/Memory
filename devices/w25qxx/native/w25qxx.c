@@ -106,8 +106,16 @@ static os_result w25qxx_write_enable(os_spi spi, os_deadline deadline)
 
 static bool w25qxx_is_aborted(w25qxx_dev_state *st)
 {
-  irqstate_t flags = spin_lock_irqsave(&st->lock);
-  bool aborted = st->abort_requested;
+  irqstate_t flags;
+  bool aborted;
+
+  if (st->mtd_port != NULL && os_mtd_backend_is_closing(st->mtd_port))
+    {
+      return true;
+    }
+
+  flags = spin_lock_irqsave(&st->lock);
+  aborted = st->abort_requested;
   spin_unlock_irqrestore(&st->lock, flags);
   return aborted;
 }
