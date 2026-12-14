@@ -917,11 +917,12 @@ static os_result at24cxx_probe(const os_device_desc *dev,
   st->info.xip_base    = 0u;
   st->info.caps        = OS_MTD_CAP_NO_ERASE;
 
-  st->mtd_port = os_mtd_backend_register(dev, &st->backend);
-  if (st->mtd_port == NULL)
+  if (os_mtd_register_device(dev, &st->backend).code != OS_OK)
     {
       return AT24_RES(OS_NO_MEMORY);
     }
+
+  st->mtd_port = __atomic_load_n(&st->backend.owner, __ATOMIC_ACQUIRE);
 
   return OS_RESULT_OK;
 }

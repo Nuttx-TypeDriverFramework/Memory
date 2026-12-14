@@ -642,12 +642,13 @@ static os_result w25qxx_probe(const os_device_desc *dev,
                       (uint32_t)id_bytes[2];
   st->use_4byte_addr = total_bytes > W25QXX_ADDR_4B_LIMIT;
 
-  st->mtd_port = os_mtd_backend_register(dev, &st->backend);
-  if (st->mtd_port == NULL)
+  if (os_mtd_register_device(dev, &st->backend).code != OS_OK)
     {
       memset(st, 0, sizeof(*st));
       return W25_RES(OS_CONFIG_CONFLICT);
     }
+
+  st->mtd_port = __atomic_load_n(&st->backend.owner, __ATOMIC_ACQUIRE);
 
   st->probed = true;
   return OS_RESULT_OK;
