@@ -631,8 +631,51 @@ typedef struct eeprom_fixture
   os_mtd_dev                   mtd_storage;
   os_mtd_family_config_t       fam_cfg;
   struct at24cxx_driver_config drv_cfg;
-  at24cxx_priv_storage         priv;
+  uint8_t                     *priv_raw;
 } eeprom_fixture;
+
+static uint8_t *alloc_driver_priv(const os_driver *drv, uint8_t **out_raw)
+{
+  size_t size  = drv->priv_size;
+  size_t align = drv->priv_align;
+  uint8_t *raw;
+  uintptr_t aligned;
+
+  if (size == 0u || align == 0u || (align & (align - 1u)) != 0u)
+    {
+      abort();
+    }
+
+  if (align <= _Alignof(max_align_t))
+    {
+      raw = (uint8_t *)calloc(1u, size);
+      if (raw == NULL || ((uintptr_t)raw & (align - 1u)) != 0u)
+        {
+          abort();
+        }
+      *out_raw = raw;
+      return raw;
+    }
+
+  raw = (uint8_t *)calloc(1u, size + align - 1u);
+  if (raw == NULL)
+    {
+      abort();
+    }
+  aligned = ((uintptr_t)raw + (align - 1u)) & ~(uintptr_t)(align - 1u);
+  *out_raw = raw;
+  return (uint8_t *)aligned;
+}
+
+static void fixture_deinit(eeprom_fixture *fx)
+{
+  if (fx != NULL)
+    {
+      free(fx->priv_raw);
+      fx->priv_raw = NULL;
+      fx->dev_desc.drv_priv = 0u;
+    }
+}
 
 static void fixture_init(eeprom_fixture *fx,
                          const char *bus_name,
@@ -644,7 +687,12 @@ static void fixture_init(eeprom_fixture *fx,
                          uint8_t write_cycle_ms,
                          const os_device_desc *wp_dev)
 {
+  uint8_t *old_raw = fx->priv_raw;
+  uint8_t *priv_aligned;
+
+  free(old_raw);
   memset(fx, 0, sizeof(*fx));
+  priv_aligned = alloc_driver_priv(&at24cxx_driver, &fx->priv_raw);
   fx->bus_desc.name = bus_name;
   fx->bus_desc.family = OS_FAMILY_I2C;
   fx->bus_desc.state = OS_DEVICE_STATE_READY;
@@ -666,7 +714,7 @@ static void fixture_init(eeprom_fixture *fx,
   fx->dev_desc.hw_config = (uint8_t *)&fx->drv_cfg;
   fx->dev_desc.family_config = (uint8_t *)&fx->fam_cfg;
   fx->dev_desc.runtime = (uint8_t *)&fx->mtd_storage;
-  fx->dev_desc.drv_priv = (uintptr_t)&fx->priv;
+  fx->dev_desc.drv_priv = (uintptr_t)priv_aligned;
 }
 
 static os_result fixture_probe(eeprom_fixture *fx)
@@ -691,7 +739,7 @@ static os_result fixture_probe(eeprom_fixture *fx)
 
 static int test_bl24c16f_multi_addr_and_page_split(void)
 {
-  eeprom_fixture fx;
+  static eeprom_fixture fx;
   os_mtd mtd = OS_MTD_INVALID;
   os_mtd_info info;
   os_mtd_xip_view xip;
@@ -764,6 +812,7 @@ static int test_bl24c16f_multi_addr_and_page_split(void)
   TEST_CHECK(g_i2c_open_count == 0u);
   os_mtd_family_reset();
   mock_i2c_reset();
+  fixture_deinit(&fx);
   return 0;
 }
 
@@ -774,7 +823,7 @@ static int test_bl24c16f_multi_addr_and_page_split(void)
 
 static int test_at24c256_2byte_and_chunked_read(void)
 {
-  eeprom_fixture fx;
+  static eeprom_fixture fx;
   os_mtd mtd = OS_MTD_INVALID;
   uint8_t tx[600];
   uint8_t rx[600];
@@ -831,6 +880,7 @@ static int test_at24c256_2byte_and_chunked_read(void)
   TEST_CHECK(g_i2c_open_count == 0u);
   os_mtd_family_reset();
   mock_i2c_reset();
+  fixture_deinit(&fx);
   return 0;
 }
 
@@ -841,7 +891,7 @@ static int test_at24c256_2byte_and_chunked_read(void)
 
 static int test_at24c1024_full_page_and_64kb_switch(void)
 {
-  eeprom_fixture fx;
+  static eeprom_fixture fx;
   os_mtd mtd = OS_MTD_INVALID;
   uint8_t tx[256];
   uint8_t rx[256];
@@ -888,6 +938,7 @@ static int test_at24c1024_full_page_and_64kb_switch(void)
   TEST_CHECK(g_i2c_open_count == 0u);
   os_mtd_family_reset();
   mock_i2c_reset();
+  fixture_deinit(&fx);
   return 0;
 }
 
@@ -898,7 +949,7 @@ static int test_at24c1024_full_page_and_64kb_switch(void)
 
 static int test_overwrite_and_erase(void)
 {
-  eeprom_fixture fx;
+  static eeprom_fixture fx;
   os_mtd mtd = OS_MTD_INVALID;
   uint8_t zeros[32];
   uint8_t pat[32];
@@ -944,6 +995,7 @@ static int test_overwrite_and_erase(void)
   TEST_CHECK(os_mtd_close(mtd, OS_DEADLINE_MS(200)).code == OS_OK);
   os_mtd_family_reset();
   mock_i2c_reset();
+  fixture_deinit(&fx);
   return 0;
 }
 
@@ -954,7 +1006,7 @@ static int test_overwrite_and_erase(void)
 
 static int test_ack_polling_quantized_clock(void)
 {
-  eeprom_fixture fx;
+  static eeprom_fixture fx;
   os_mtd mtd = OS_MTD_INVALID;
   uint8_t byte = 0x5Au;
   os_result res;
@@ -1022,6 +1074,7 @@ static int test_ack_polling_quantized_clock(void)
   TEST_CHECK(os_mtd_close(mtd, OS_DEADLINE_MS(200)).code == OS_OK);
   os_mtd_family_reset();
   mock_i2c_reset();
+  fixture_deinit(&fx);
   return 0;
 }
 
@@ -1032,7 +1085,7 @@ static int test_ack_polling_quantized_clock(void)
 
 static int test_probe_hot_reset_and_errors(void)
 {
-  eeprom_fixture fx;
+  static eeprom_fixture fx;
   os_result res;
 
   /* 6a: 1st NACK (hot reset during t_WR), 2nd ACK -> OS_OK */
@@ -1079,6 +1132,7 @@ static int test_probe_hot_reset_and_errors(void)
 
   os_mtd_family_reset();
   mock_i2c_reset();
+  fixture_deinit(&fx);
   return 0;
 }
 
@@ -1089,7 +1143,7 @@ static int test_probe_hot_reset_and_errors(void)
 
 static int test_wp_gpio_protection_and_errors(void)
 {
-  eeprom_fixture fx;
+  static eeprom_fixture fx;
   os_mtd mtd = OS_MTD_INVALID;
   uint8_t tx[8] = { 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u };
   uint8_t rx[8];
@@ -1159,6 +1213,7 @@ static int test_wp_gpio_protection_and_errors(void)
   TEST_CHECK(g_wp_pin.level == OS_GPIO_ACTIVE);
   os_mtd_family_reset();
   mock_i2c_reset();
+  fixture_deinit(&fx);
   return 0;
 }
 
@@ -1170,8 +1225,8 @@ static int test_wp_gpio_protection_and_errors(void)
 
 static int test_rollback_write_pending_and_dual_instance(void)
 {
-  eeprom_fixture fx0;
-  eeprom_fixture fx1;
+  static eeprom_fixture fx0;
+  static eeprom_fixture fx1;
   os_mtd mtd0 = OS_MTD_INVALID;
   os_mtd mtd1 = OS_MTD_INVALID;
   uint8_t tx0[16];
@@ -1283,6 +1338,8 @@ static int test_rollback_write_pending_and_dual_instance(void)
 
   os_mtd_family_reset();
   mock_i2c_reset();
+  fixture_deinit(&fx1);
+  fixture_deinit(&fx0);
   return 0;
 }
 
@@ -1293,7 +1350,7 @@ static int test_rollback_write_pending_and_dual_instance(void)
 
 static int test_untrusted_dtb_negative_matrix(void)
 {
-  eeprom_fixture fx;
+  static eeprom_fixture fx;
 
   os_mtd_family_reset();
   mock_i2c_reset();
@@ -1369,6 +1426,7 @@ static int test_untrusted_dtb_negative_matrix(void)
   TEST_CHECK(g_i2c_open_count == 0u);
   os_mtd_family_reset();
   mock_i2c_reset();
+  fixture_deinit(&fx);
   return 0;
 }
 

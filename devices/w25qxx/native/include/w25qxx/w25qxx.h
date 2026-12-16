@@ -18,11 +18,6 @@ struct w25qxx_driver_config
   uint32_t capacity_bytes;
 };
 
-typedef struct w25qxx_priv_storage
-{
-  _Alignas(8) uint8_t opaque[sizeof(uintptr_t) == 4u ? 88u : 128u];
-} w25qxx_priv_storage;
-
 OS_DRIVER_DECLARE(w25qxx_driver, struct w25qxx_driver_config);
 
 #ifdef __cplusplus

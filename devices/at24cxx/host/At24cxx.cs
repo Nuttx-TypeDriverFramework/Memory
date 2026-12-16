@@ -55,8 +55,7 @@ public sealed record At24cxx : DeviceNode, II2cDeviceNode, IBindableDeviceNode, 
         Header: At24cxxHeader,
         ConfigSymbol: "AT24CXX",
         Family: MtdFamily.Ref,
-        ConfigSchema: DriverConfigSchema,
-        PrivStateType: new CType("at24cxx_priv_storage", At24cxxHeader));
+        ConfigSchema: DriverConfigSchema);
 
     public At24cxx(
         string name,
@@ -277,13 +276,11 @@ public sealed record At24cxx : DeviceNode, II2cDeviceNode, IBindableDeviceNode, 
     }
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
         bool withGpio = false,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
         MtdFamily.Support(
             DriverRef,
-            maxDevices,
             withGpio ? ["OS_I2C", "OS_GPIO"] : ["OS_I2C"],
             file: file,
             member: member);

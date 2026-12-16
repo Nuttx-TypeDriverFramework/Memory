@@ -24,8 +24,7 @@ public sealed record W25qxx : DeviceNode, ISpiDeviceNode, IBindableDeviceNode
         Header: W25qxxHeader,
         ConfigSymbol: "W25QXX",
         Family: MtdFamily.Ref,
-        ConfigSchema: DriverConfigSchema,
-        PrivStateType: new CType("w25qxx_priv_storage", W25qxxHeader));
+        ConfigSchema: DriverConfigSchema);
 
     /// <summary>
     /// Chip-independent JEDEC / 4-byte Quad-SPI NOR flash geometry and command specification
@@ -178,8 +177,7 @@ public sealed record W25qxx : DeviceNode, ISpiDeviceNode, IBindableDeviceNode
     }
 
     public static DriverSupport Support(
-        uint maxDevices = 1,
         [CallerFilePath] string file = "",
         [CallerMemberName] string member = "") =>
-        MtdFamily.Support(DriverRef, maxDevices, file: file, member: member);
+        MtdFamily.Support(DriverRef, file: file, member: member);
 }

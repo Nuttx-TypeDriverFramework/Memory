@@ -72,11 +72,6 @@ typedef struct at24cxx_dev_state
   bool                                 write_pending;
 } at24cxx_dev_state;
 
-_Static_assert(sizeof(at24cxx_dev_state) <= sizeof(at24cxx_priv_storage),
-               "at24cxx_priv_storage too small for at24cxx_dev_state");
-_Static_assert(_Alignof(at24cxx_dev_state) <= _Alignof(at24cxx_priv_storage),
-               "at24cxx_priv_storage alignment insufficient");
-
 static bool at24cxx_is_pow2(uint32_t value)
 {
   return value != 0u && (value & (value - 1u)) == 0u;
@@ -929,5 +924,5 @@ static os_result at24cxx_probe(const os_device_desc *dev,
 
 OS_DRIVER_WITH_PRIV(at24cxx_driver,
                     struct at24cxx_driver_config,
-                    at24cxx_priv_storage,
+                    at24cxx_dev_state,
                     at24cxx_probe);

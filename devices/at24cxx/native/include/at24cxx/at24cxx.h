@@ -23,17 +23,6 @@ struct at24cxx_driver_config
   uint8_t               write_cycle_ms; /* Datasheet max t_WR in ms (default 5, range 1..50) */
 };
 
-typedef struct at24cxx_priv_storage
-{
-  _Alignas(8) uint8_t opaque[sizeof(uintptr_t) == 4u ? 416u : 480u];
-} at24cxx_priv_storage;
-
-_Static_assert(sizeof(at24cxx_priv_storage) ==
-                 (sizeof(uintptr_t) == 4u ? 416u : 480u),
-               "at24cxx_priv_storage size mismatch");
-_Static_assert(_Alignof(at24cxx_priv_storage) >= 8u,
-               "at24cxx_priv_storage must be at least 8-byte aligned");
-
 OS_DRIVER_DECLARE(at24cxx_driver, struct at24cxx_driver_config);
 
 #ifdef __cplusplus

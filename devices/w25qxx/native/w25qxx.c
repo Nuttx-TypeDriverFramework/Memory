@@ -49,11 +49,6 @@ typedef struct w25qxx_dev_state
   bool                                 probed;
 } w25qxx_dev_state;
 
-_Static_assert(sizeof(w25qxx_dev_state) <= sizeof(w25qxx_priv_storage),
-               "w25qxx_priv_storage too small");
-_Static_assert(_Alignof(w25qxx_dev_state) <= _Alignof(w25qxx_priv_storage),
-               "w25qxx_priv_storage alignment insufficient");
-
 static uint32_t encode_cmd_addr(uint8_t *hdr,
                                 uint8_t cmd_3b,
                                 uint8_t cmd_4b,
@@ -656,5 +651,5 @@ static os_result w25qxx_probe(const os_device_desc *dev,
 
 OS_DRIVER_WITH_PRIV(w25qxx_driver,
                     struct w25qxx_driver_config,
-                    w25qxx_priv_storage,
+                    w25qxx_dev_state,
                     w25qxx_probe);
